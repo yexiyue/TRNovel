@@ -373,3 +373,9 @@ TRNovel `[tts].playback`（streaming/after_chapter_ready）随 config.toml 持�
 ### 重播失败后的暂停状态（2026-10-14）
 
 `pending_paused` 只属于正在准备的显式重播。取消、准备错误与命令失败均清除它，否则用户后续主动播放会继承失败重播的暂停状态。回归使用假 worker 的一次性准备错误验证，不下载模型。
+
+### 书源会话与主动重新登录
+
+本地保存的 Cookie 或登录请求头无法证明书站仍承认该会话。书源列表的 `L` 始终打开登录页，`Enter` 打开选书页。登录任务在内存中准备新会话，由登录页在确认未取消后原子写回；脚本可以继续读取已保存的账号资料，浏览器只提交这次从相关域取得的 Cookie 和 token。回归使用 `tests/pty/book_source_login.py` 的隔离目录和本地站点。
+
+构建全功能 `trn` 后，将 `TRNOVEL_TEST_BINARY` 指向二进制副本，运行 `uv run tests/pty/book_source_login.py --browser`。该命令验证 `Enter`、`L` 和菜单，逐字节核对脚本失败与取消后的会话文件，再确认脚本与浏览器登录成功后旧凭证已移除。`--browser` 使用系统浏览器打开本地测试页，并额外验证浏览器取消。

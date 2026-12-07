@@ -94,6 +94,14 @@ impl AppNavigate {
         self.router.push_with_state(path, state);
     }
 
+    pub fn replace_with_state<T: Send + Sync + 'static>(&mut self, path: &str, state: T) {
+        let mut trail = self.trail.write();
+        let current = trail.current;
+        trail.paths[current] = path.into();
+        trail.paths.truncate(current + 1);
+        self.router.replace_with_state(path, state);
+    }
+
     pub fn go(&mut self, delta: i32) {
         self.trail.write().go(delta);
         self.router.go(delta);

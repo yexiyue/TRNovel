@@ -67,7 +67,7 @@ import { Steps, Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 
 ## 书源登录
 
-番茄等部分站点的完整内容需要**登录**。当书源配置了登录信息(`loginUrl` 或 `loginUi`)时,在仅选择模式下选中该书源,按 `L` 进入登录页。TRNovel 支持两种登录方式:
+番茄等部分站点的完整内容需要**登录**。在书源列表中，按 `Enter` 进入选书。支持登录的书源随时可以按 `L` 进入登录页，列表中的「已保存会话 · L 重新登录」表示本地已有会话。重新登录成功后会替换当前书源的会话，取消或失败会保留原会话。
 
 ### 表单登录
 
@@ -101,4 +101,4 @@ import { Steps, Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 }
 ```
 
-<Aside type="note">登录态(cookie / token)经**机器绑定的 AES 加密**保存在 `~/.trnovel/data/source-state/`,之后请求自动复用并在过期后自动清理,无需重复登录。完整的番茄浏览器登录演示见仓库 `docs/tapes/login-fanqie.tape`(需系统已装 Chrome / Edge,真机录制)。</Aside>
+<Aside type="note">TRNovel 将书源会话保存在 `~/.trnovel/data/source-state/`，后续请求会自动复用。站点提前让会话失效时，可以回到书源列表按 `L` 重新登录。完整的番茄浏览器登录演示见仓库 `docs/tapes/login-fanqie.tape`（需安装 Chrome 或 Edge）。</Aside>

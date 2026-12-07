@@ -18,8 +18,8 @@ use std::sync::atomic::Ordering;
 use tui_input::{Input, backend::crossterm::EventHandler};
 
 use crate::{
+    cache::save_source_state,
     components::{Loading, WarningModal},
-    errors::Errors,
     hooks::UseInitState,
     login::{browser_login, is_script_login, login_info_json, script_login},
     theme::AppChromeTheme,
@@ -46,62 +46,72 @@ pub fn BookSourceLogin(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut active = hooks.use_state(|| 0usize);
     let mut submit = hooks.use_state(|| 0u32);
     let signal = hooks.use_state(LoginSignal::default);
-    // 浏览器登录进行中:显示「Enter 完成 / Esc 取消」提示并接收按键翻转 signal。
-    let mut browsering = hooks.use_state(|| false);
     // 提交互斥(同步置位):loading 经 use_effect_state 有 200ms 防抖窗口,窗口内二次 Enter
     // 会替换在飞登录 future(双开浏览器抢同一 profile / 丢弃脚本登录结果),故按键互斥
     // 以 in_flight 为准,loading 仅驱动 spinner 渲染。
     let mut in_flight = hooks.use_state(|| false);
 
     // 触发登录:keyed on submit 计数(mount 时 submit=0 → no-op,不自动登录)。
-    let (_done, loading, error) = hooks.use_effect_state(
+    let attempt = submit.get();
+    let (pending, loading, error) = hooks.use_effect_state(
         {
             let source = source.clone();
             async move {
-                if submit.get() == 0 {
-                    return Ok::<(), Errors>(());
+                if attempt == 0 {
+                    return Ok(None);
                 }
-                // 包住结果统一复位 in_flight(覆盖 `?` 失败路径),否则一次失败后页面永久锁死。
-                let result = async {
-                    if script {
-                        let info = if n > 0 {
-                            let pairs: Vec<(String, String)> = source
-                                .login_ui
-                                .iter()
-                                .zip(fields.read().iter())
-                                .map(|(row, inp)| (row.name.clone(), inp.value().to_string()))
-                                .collect();
-                            Some(login_info_json(&pairs))
-                        } else {
-                            None
-                        };
-                        script_login(source.clone(), info).await?;
-                    } else {
-                        let sig = signal.read().clone();
-                        browser_login(source.clone(), sig).await?;
-                    }
-                    Ok::<(), Errors>(())
+                let sig = signal.read().clone();
+                let result = if script {
+                    let info = (n > 0).then(|| {
+                        let pairs: Vec<(String, String)> = source
+                            .login_ui
+                            .iter()
+                            .zip(fields.read().iter())
+                            .map(|(row, inp)| (row.name.clone(), inp.value().to_string()))
+                            .collect();
+                        login_info_json(&pairs)
+                    });
+                    script_login(source, info).await
+                } else {
+                    browser_login(source, sig.clone()).await
+                };
+                if sig.cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
                 }
-                .await;
-                in_flight.set(false);
-                result
+                if result.is_err() {
+                    in_flight.set(false);
+                }
+                result.map(Some)
             }
         },
-        submit.get(),
+        attempt,
     );
 
-    // 登录成功(已触发、加载完、无错)→ 复位输入态并**直接进入选书页**(而非弹回书源列表),
-    // 登录态已落盘、随 build_engine 注入,用户即可读全本;再回列表时该源显示「已登录」。
+    // 在 UI 线程处理取消与写回，已离开的登录页无法提交迟到的后台结果。
+    let ready = in_flight.get()
+        && pending.read().as_ref().is_some_and(|session| {
+            session.is_some() || signal.read().cancel.load(Ordering::Relaxed)
+        });
     hooks.use_effect(
         {
             let source = source.clone();
             move || {
-                if submit.get() > 0 && !loading.get() && error.read().is_none() {
-                    navigate.push_with_state("/select-books", source.clone());
+                if !ready {
+                    return;
+                }
+                let session = pending.write().take().flatten();
+                in_flight.set(false);
+                if signal.read().cancel.load(Ordering::Relaxed) {
+                    navigate.go(-1);
+                } else if let Some(session) = session {
+                    match save_source_state(&source.url, &session) {
+                        Ok(()) => navigate.replace_with_state("/select-books", source.clone()),
+                        Err(e) => *error.write() = Some(e),
+                    }
                 }
             }
         },
-        loading.get(),
+        (attempt, ready),
     );
 
     hooks.use_event_handler(
@@ -114,32 +124,25 @@ pub fn BookSourceLogin(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if key.kind != KeyEventKind::Press {
                 return EventResult::Ignored;
             }
-            // 登录进行中(in_flight 同步互斥):浏览器登录可 Enter 完成 / Esc 取消;
-            // 脚本登录 Esc 可放弃等待返回书源页;其余按键忽略(但本层独占,统一 Consumed)。
             if in_flight.get() {
-                if browsering.get() {
-                    match key.code {
-                        // done/cancel 仍附加 loading(>200ms)条件:避免浏览器尚未真正启动时
-                        // 抢先置 done,把空产物当成功提交。
-                        KeyCode::Enter if loading.get() => {
-                            signal.read().done.store(true, Ordering::Relaxed)
+                match key.code {
+                    KeyCode::Esc => {
+                        signal.read().cancel.store(true, Ordering::Relaxed);
+                        // 浏览器任务完成关闭后再离页。脚本结果只会在本页提交。
+                        if script {
+                            navigate.go(-1);
                         }
-                        KeyCode::Esc if loading.get() => {
-                            signal.read().cancel.store(true, Ordering::Relaxed)
-                        }
-                        _ => {}
                     }
-                } else if key.code == KeyCode::Esc {
-                    // 脚本登录无取消通道(spawn_blocking 里的 block_on 不可中断):允许用户
-                    // 离开登录页;在飞任务由 30s 默认超时兜底自行了结,其慢成功结果随组件
-                    // 卸载被丢弃不落盘(用户主动放弃语义,可接受)。
-                    navigate.push("/book-source");
+                    KeyCode::Enter if !script && loading.get() => {
+                        signal.read().done.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
                 return EventResult::Consumed;
             }
             match key.code {
                 KeyCode::Esc => {
-                    navigate.push("/book-source");
+                    navigate.go(-1);
                     EventResult::Consumed
                 }
                 KeyCode::Down | KeyCode::Tab if n > 0 => {
@@ -155,12 +158,9 @@ pub fn BookSourceLogin(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     if misconfigured {
                         return EventResult::Consumed;
                     }
-                    // 重试前清掉上次错误:返回导航以 error 为空为条件,不清的话即使重试成功
-                    // 也永远卡在错误弹窗、不返回书源页。
                     error.write().take();
-                    if !script {
-                        browsering.set(true);
-                    }
+                    pending.write().take();
+                    signal.read().reset();
                     in_flight.set(true);
                     submit.set(submit.get() + 1);
                     EventResult::Consumed
@@ -215,9 +215,9 @@ pub fn BookSourceLogin(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let hint = if misconfigured {
         "该书源登录配置不完整(联系书源作者修正)· Esc 返回"
-    } else if in_flight.get() && !browsering.get() {
+    } else if in_flight.get() && script {
         "脚本登录中... Esc 放弃等待并返回"
-    } else if browsering.get() && loading.get() {
+    } else if in_flight.get() && loading.get() {
         "浏览器登录中:在弹出的浏览器里登录,完成后按 Enter,取消按 Esc"
     } else if script {
         "↑/↓/Tab 切换字段 · 输入凭据 · Enter 登录 · Esc 返回"
@@ -240,7 +240,7 @@ pub fn BookSourceLogin(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         }
         {if loading.get() {
-            element!(Loading(tip: if browsering.get() {"等待浏览器登录..."} else {"登录中..."})).into_any()
+            element!(Loading(tip: if script {"登录中..."} else {"等待浏览器登录..."})).into_any()
         } else {
             element!(Fragment).into_any()
         }}
